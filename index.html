@@ -13,20 +13,21 @@
     button, .btn { cursor: pointer; background: #2563eb; border-color: #2563eb; }
     .topbar { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; padding: 12px 16px; background: #111827; }
     .actions, .row { display: flex; flex-wrap: wrap; gap: 8px; }
-    .table-wrap { overflow-x: auto; }
+    .table-wrap { overflow-x: auto; margin-top: 10px; }
     table { width: 100%; border-collapse: collapse; font-size: 14px; }
     th, td { border: 1px solid #334155; padding: 8px; text-align: left; white-space: nowrap; }
     th { background: #0f172a; }
     .cal-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 10px; }
     .cal-day { background: #0f172a; border: 1px solid #334155; border-radius: 10px; padding: 10px; }
-    .err { color: #f87171; }
+    .err { color: #f87171; min-height: 18px; }
+    a { color: #93c5fd; }
   </style>
 </head>
 <body>
   <div id="loginBox" class="card login-card">
     <h2>Kirish</h2>
-    <input id="loginPhone" placeholder="Telefon (+99890...)" />
-    <input id="loginPass" type="password" placeholder="Parol" />
+    <input id="loginPhone" placeholder="Telefon (+99890...)" autocomplete="tel" />
+    <input id="loginPass" type="password" placeholder="Parol" autocomplete="current-password" />
     <button onclick="login()">Kirish</button>
     <p id="loginErr" class="err"></p>
   </div>
@@ -45,7 +46,7 @@
         </select>
         <button onclick="loadOrders()">Filtrlash</button>
         <a id="xlsxLink" class="btn" href="/api/orders/export.xlsx">Excel (.xlsx)</a>
-        <a class="btn" href="/api/orders/export.csv">CSV</a>
+        <a id="csvLink" class="btn" href="/api/orders/export.csv">CSV</a>
         <button onclick="logout()">Chiqish</button>
       </div>
     </header>
@@ -81,7 +82,7 @@
           <option value="admin">Admin</option>
         </select>
         <input id="stTgId" placeholder="Telegram ID (ixtiyoriy)" />
-        <input id="stPass" placeholder="Parol" />
+        <input id="stPass" type="password" placeholder="Parol" />
         <button onclick="createStaff()">Yaratish</button>
       </div>
       <div class="table-wrap">
@@ -95,7 +96,25 @@
 
   <script>
     let currentUser = null;
+
+    function esc(v) {
+      return String(v ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    function showLogin(msg = "") {
+      currentUser = null;
+      document.getElementById("appBox").classList.add("hidden");
+      document.getElementById("loginBox").classList.remove("hidden");
+      document.getElementById("loginErr").textContent = msg;
+    }
+
     async function login() {
+      const errEl = document.getElementById("loginErr");
+      errEl.textContent = "";
       const r = await fetch("/api/login", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -104,58 +123,125 @@
           password: document.getElementById("loginPass").value
         })
       });
-      const d = await r.json();
-      if (!r.ok) { document.getElementById("loginErr").textContent = d.error || "Xato"; return; }
-      document.getElementById("loginErr").textContent = "";
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        errEl.textContent = d.error || `Xato (${r.status})`;
+        return;
+      }
       await checkMe();
     }
-    async function logout() { await fetch("/api/logout", { method: "POST" }); location.reload(); }
+
+    async function logout() {
+      await fetch("/api/logout", { method: "POST" }).catch(() => {});
+      showLogin();
+    }
+
     async function checkMe() {
       const r = await fetch("/api/me");
-      if (!r.ok) return;
+      if (!r.ok) {
+        showLogin();
+        return;
+      }
       const d = await r.json();
       currentUser = d.user;
       document.getElementById("loginBox").classList.add("hidden");
       document.getElementById("appBox").classList.remove("hidden");
       document.getElementById("meInfo").textContent = `${currentUser.full_name} (${currentUser.role})`;
-      if (currentUser.role === "admin") { document.getElementById("staffSection").classList.remove("hidden"); loadStaff(); }
+      if (currentUser.role === "admin") {
+        document.getElementById("staffSection").classList.remove("hidden");
+        await loadStaff();
+      } else {
+        document.getElementById("staffSection").classList.add("hidden");
+      }
       await loadOrders();
     }
-    function updateExportLinks() {
+
+    function buildQueryString() {
       const qs = new URLSearchParams();
-      const df = document.getElementById("dateFrom").value, dt = document.getElementById("dateTo").value;
-      if (df) qs.set("date_from", df); if (dt) qs.set("date_to", dt);
-      document.getElementById("xlsxLink").href = `/api/orders/export.xlsx?${qs.toString()}`;
+      const df = document.getElementById("dateFrom").value;
+      const dt = document.getElementById("dateTo").value;
+      const st = document.getElementById("statusFilter").value;
+      if (df) qs.set("date_from", df);
+      if (dt) qs.set("date_to", dt);
+      if (st) qs.set("status", st);
+      return qs.toString();
     }
+
+    function updateExportLinks() {
+      const q = buildQueryString();
+      const suffix = q ? `?${q}` : "";
+      document.getElementById("xlsxLink").href = `/api/orders/export.xlsx${suffix}`;
+      document.getElementById("csvLink").href = `/api/orders/export.csv${suffix}`;
+    }
+
     async function loadOrders() {
       updateExportLinks();
-      const qs = new URLSearchParams();
-      const df = document.getElementById("dateFrom").value, dt = document.getElementById("dateTo").value, st = document.getElementById("statusFilter").value;
-      if (df) qs.set("date_from", df); if (dt) qs.set("date_to", dt); if (st) qs.set("status", st);
-      const r = await fetch(`/api/orders?${qs.toString()}`);
-      const items = (await r.json()).items || [];
+      const q = buildQueryString();
+      const r = await fetch(`/api/orders${q ? `?${q}` : ""}`);
+      if (r.status === 401) {
+        showLogin("Sessiya tugadi, qayta kiring.");
+        return;
+      }
+      const d = await r.json().catch(() => ({}));
+      const items = d.items || [];
+
       document.querySelector("#ordersTable tbody").innerHTML = items.map(o => {
-        const mapLink = (o.lat && o.lon) ? `<a target="_blank" href="https://maps.google.com/?q=${o.lat},${o.lon}">Xarita</a>` : "-";
-        return `<tr><td>${o.code}</td><td>${o.created_at || ""}</td><td>${o.status}</td><td>${o.client_name || ""}</td><td>${o.client_phone || ""}</td><td>${o.items_text || ""}</td><td>${Number(o.total_price || 0).toLocaleString()}</td><td>${o.comment || ""}</td><td>${mapLink}</td></tr>`;
-      }).join("");
+        const hasCoords = o.lat !== null && o.lat !== undefined && o.lon !== null && o.lon !== undefined;
+        const mapLink = hasCoords
+          ? `<a target="_blank" rel="noopener" href="https://maps.google.com/?q=${encodeURIComponent(o.lat)},${encodeURIComponent(o.lon)}">Xarita</a>`
+          : "-";
+        return `<tr>
+          <td>${esc(o.code)}</td>
+          <td>${esc(o.created_at || "")}</td>
+          <td>${esc(o.status)}</td>
+          <td>${esc(o.client_name || "")}</td>
+          <td>${esc(o.client_phone || "")}</td>
+          <td>${esc(o.items_text || "")}</td>
+          <td>${Number(o.total_price || 0).toLocaleString()}</td>
+          <td>${esc(o.comment || "")}</td>
+          <td>${mapLink}</td>
+        </tr>`;
+      }).join("") || `<tr><td colspan="9">Buyurtmalar topilmadi</td></tr>`;
+
       const byDay = {};
       for (const o of items) {
         const day = (o.created_at || "").slice(0, 10) || "Noma'lum";
-        byDay[day] = byDay[day] || { count: 0, sum: 0, times: [] };
-        byDay[day].count += 1; byDay[day].sum += Number(o.total_price || 0);
-        const t = (o.created_at || "").slice(11, 16); if (t) byDay[day].times.push(t);
+        if (!byDay[day]) byDay[day] = { count: 0, sum: 0, times: [] };
+        byDay[day].count += 1;
+        byDay[day].sum += Number(o.total_price || 0);
+        const t = (o.created_at || "").slice(11, 16);
+        if (t) byDay[day].times.push(t);
       }
-      document.getElementById("calendarGrid").innerHTML = Object.entries(byDay).map(([day, info]) =>
-        `<div class="cal-day"><strong>${day}</strong><div>Buyurtma: ${info.count} ta</div><div>Summa: ${info.sum.toLocaleString()}</div><small>Vaqtlari: ${info.times.slice(0, 4).join(", ") || "-"}</small></div>`
-      ).join("") || "<div>Ma'lumot yo‘q</div>";
+
+      const calHtml = Object.entries(byDay).map(([day, info]) =>
+        `<div class="cal-day">
+          <strong>${esc(day)}</strong>
+          <div>Buyurtma: ${info.count} ta</div>
+          <div>Summa: ${info.sum.toLocaleString()}</div>
+          <small>Vaqtlari: ${esc(info.times.slice(0, 4).join(", ") || "-")}</small>
+        </div>`
+      ).join("");
+
+      document.getElementById("calendarGrid").innerHTML = calHtml || "<div>Ma'lumot yo‘q</div>";
     }
+
     async function loadStaff() {
-      const r = await fetch("/api/staff"); if (!r.ok) return;
-      const items = (await r.json()).items || [];
+      const r = await fetch("/api/staff");
+      if (!r.ok) return;
+      const d = await r.json().catch(() => ({}));
+      const items = d.items || [];
       document.querySelector("#staffTable tbody").innerHTML = items.map(s =>
-        `<tr><td>${s.id}</td><td>${s.full_name}</td><td>${s.phone}</td><td>${s.role}</td><td>${s.tg_id || "-"}</td><td>${s.created_at || ""}</td></tr>`
+        `<tr>
+          <td>${esc(s.id)}</td>
+          <td>${esc(s.full_name)}</td>
+          <td>${esc(s.phone)}</td>
+          <td>${esc(s.role)}</td>
+          <td>${esc(s.tg_id || "-")}</td>
+          <td>${esc(s.created_at || "")}</td>
+        </tr>`
       ).join("");
     }
+
     async function createStaff() {
       const r = await fetch("/api/staff", {
         method: "POST",
@@ -168,10 +254,19 @@
           password: document.getElementById("stPass").value
         })
       });
-      const d = await r.json();
-      if (!r.ok) { alert(d.error || "Xato"); return; }
-      alert("Yaratildi!"); loadStaff();
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        alert(d.error || "Xato");
+        return;
+      }
+      document.getElementById("stName").value = "";
+      document.getElementById("stPhone").value = "";
+      document.getElementById("stTgId").value = "";
+      document.getElementById("stPass").value = "";
+      alert("Yaratildi!");
+      await loadStaff();
     }
+
     checkMe();
   </script>
 </body>
