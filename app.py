@@ -1,14 +1,19 @@
 import asyncio
 import csv
 import io
-import json
 import os
 import threading
-from datetime import datetime
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import CommandStart
-from aiogram.types import Message
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.types import (
+    KeyboardButton,
+    Message,
+    ReplyKeyboardMarkup,
+    ReplyKeyboardRemove,
+)
 from flask import (
     Flask,
     jsonify,
@@ -39,8 +44,19 @@ _bots_started = False
 _bots_lock = threading.Lock()
 
 
+class OrderForm(StatesGroup):
+    item_name = State()
+    quantity = State()
+    phone = State()
+    comment = State()
+    location = State()
+
+
 def normalize_phone(phone: str) -> str:
-    digits = "".join(ch for ch in (phone or "") if ch.isdigit())
+    raw = (phone or "").strip()
+    if raw.startswith("+tg_"):
+        return raw
+    digits = "".join(ch for ch in raw if ch.isdigit())
     if not digits:
         return ""
     if not digits.startswith("998") and len(digits) == 9:
@@ -58,6 +74,14 @@ def get_conn():
     return psycopg.connect(conn_str, row_factory=dict_row)
 
 
+def _serialize_dt(val):
+    if val is None:
+        return ""
+    if hasattr(val, "isoformat"):
+        return val.isoformat(sep=" ", timespec="seconds")
+    return str(val)
+
+
 def init_db():
     with get_conn() as conn:
         with conn.cursor() as cur:
@@ -69,7 +93,7 @@ def init_db():
                     phone TEXT UNIQUE NOT NULL,
                     password_hash TEXT NOT NULL,
                     role TEXT NOT NULL DEFAULT 'client',
-                    telegram_id BIGINT,
+                    tg_id BIGINT,
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 );
                 """
@@ -78,15 +102,17 @@ def init_db():
                 """
                 CREATE TABLE IF NOT EXISTS orders (
                     id SERIAL PRIMARY KEY,
+                    code TEXT NOT NULL DEFAULT '',
                     client_name TEXT NOT NULL,
                     client_phone TEXT NOT NULL,
                     client_tg_id BIGINT,
                     worker_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
-                    item_name TEXT NOT NULL,
-                    quantity INTEGER NOT NULL DEFAULT 1,
-                    delivery_date TEXT,
-                    notes TEXT,
-                    status TEXT NOT NULL DEFAULT 'new',
+                    items_text TEXT NOT NULL,
+                    total_price NUMERIC(14, 2) NOT NULL DEFAULT 0,
+                    comment TEXT,
+                    lat DOUBLE PRECISION,
+                    lon DOUBLE PRECISION,
+                    status TEXT NOT NULL DEFAULT 'NEW',
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 );
                 """
@@ -115,7 +141,7 @@ def current_user():
     with get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT id, full_name, phone, role, telegram_id FROM users WHERE id = %s",
+                "SELECT id, full_name, phone, role, tg_id FROM users WHERE id = %s",
                 (uid,),
             )
             return cur.fetchone()
@@ -146,6 +172,8 @@ def health():
 @app.get("/api/me")
 def api_me():
     user = current_user()
+    if not user:
+        return jsonify({"error": "Avtorizatsiya talab qilinadi"}), 401
     return jsonify({"user": user})
 
 
@@ -173,7 +201,7 @@ def api_login():
                 "full_name": user["full_name"],
                 "phone": user["phone"],
                 "role": user["role"],
-                "telegram_id": user["telegram_id"],
+                "tg_id": user["tg_id"],
             }
         }
     )
@@ -186,29 +214,42 @@ def api_logout():
 
 
 @app.get("/api/staff")
-def api_staff():
+def api_staff_list():
     _, err = require_auth(["admin"])
     if err:
         return err
     with get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT id, full_name, phone, role, telegram_id, created_at FROM users ORDER BY id DESC"
+                "SELECT id, full_name, phone, role, tg_id, created_at FROM users ORDER BY id DESC"
             )
             rows = cur.fetchall()
-    return jsonify({"users": rows})
+    items = [
+        {
+            "id": r["id"],
+            "full_name": r["full_name"],
+            "phone": r["phone"],
+            "role": r["role"],
+            "tg_id": r["tg_id"],
+            "created_at": _serialize_dt(r["created_at"]),
+        }
+        for r in rows
+    ]
+    return jsonify({"items": items})
 
 
-@app.post("/api/users")
-def api_create_user():
+@app.post("/api/staff")
+def api_staff_create():
     _, err = require_auth(["admin"])
     if err:
         return err
     data = request.get_json(silent=True) or {}
     full_name = str(data.get("full_name", "")).strip()
     phone = normalize_phone(str(data.get("phone", "")))
-    password = str(data.get("password", "")).strip()
     role = str(data.get("role", "worker")).strip()
+    password = str(data.get("password", "")).strip()
+    tg_raw = str(data.get("tg_id", "")).strip()
+    tg_id = int(tg_raw) if tg_raw.isdigit() else None
 
     if role not in ("admin", "worker", "client"):
         role = "worker"
@@ -220,54 +261,49 @@ def api_create_user():
             with conn.cursor() as cur:
                 cur.execute(
                     """
-                    INSERT INTO users (full_name, phone, password_hash, role)
-                    VALUES (%s, %s, %s, %s)
-                    RETURNING id, full_name, phone, role
+                    INSERT INTO users (full_name, phone, password_hash, role, tg_id)
+                    VALUES (%s, %s, %s, %s, %s)
+                    RETURNING id, full_name, phone, role, tg_id, created_at
                     """,
-                    (full_name, phone, generate_password_hash(password), role),
+                    (full_name, phone, generate_password_hash(password), role, tg_id),
                 )
                 created = cur.fetchone()
             conn.commit()
     except psycopg.errors.UniqueViolation:
         return jsonify({"error": "Bu telefon raqam allaqachon mavjud"}), 409
 
-    return jsonify({"user": created}), 201
+    created["created_at"] = _serialize_dt(created["created_at"])
+    return jsonify({"item": created}), 201
 
 
-@app.get("/api/orders")
-def api_orders():
-    user, err = require_auth(["admin", "worker", "client"])
-    if err:
-        return err
-
-    status = (request.args.get("status") or "").strip()
-    date_filter = (request.args.get("date") or "").strip()
-
+def _fetch_orders(user, date_from="", date_to="", status=""):
     sql = """
-        SELECT o.id, o.client_name, o.client_phone, o.client_tg_id,
-               o.worker_id, u.full_name AS worker_name,
-               o.item_name, o.quantity, o.delivery_date, o.notes,
-               o.status, o.created_at
+        SELECT o.id, o.code, o.client_name, o.client_phone, o.client_tg_id,
+               o.worker_id, o.items_text, o.total_price, o.comment,
+               o.lat, o.lon, o.status, o.created_at
         FROM orders o
-        LEFT JOIN users u ON u.id = o.worker_id
         WHERE 1=1
     """
     params = []
 
     if user["role"] == "worker":
-        sql += " AND (o.worker_id = %s OR o.status = 'new')"
+        sql += " AND (o.worker_id = %s OR o.status = 'NEW')"
         params.append(user["id"])
     elif user["role"] == "client":
         sql += " AND o.client_phone = %s"
         params.append(user["phone"])
 
-    if status and status != "all":
+    if status:
         sql += " AND o.status = %s"
         params.append(status)
 
-    if date_filter:
-        sql += " AND o.delivery_date = %s"
-        params.append(date_filter)
+    if date_from:
+        sql += " AND o.created_at::date >= %s::date"
+        params.append(date_from)
+
+    if date_to:
+        sql += " AND o.created_at::date <= %s::date"
+        params.append(date_to)
 
     sql += " ORDER BY o.id DESC"
 
@@ -276,111 +312,70 @@ def api_orders():
             cur.execute(sql, params)
             rows = cur.fetchall()
 
-    return jsonify({"orders": rows})
+    return [
+        {
+            "id": r["id"],
+            "code": r["code"] or f"ORD-{r['id']:04d}",
+            "client_name": r["client_name"],
+            "client_phone": r["client_phone"],
+            "client_tg_id": r["client_tg_id"],
+            "worker_id": r["worker_id"],
+            "items_text": r["items_text"],
+            "total_price": float(r["total_price"] or 0),
+            "comment": r["comment"] or "",
+            "lat": r["lat"],
+            "lon": r["lon"],
+            "status": r["status"],
+            "created_at": _serialize_dt(r["created_at"]),
+        }
+        for r in rows
+    ]
 
 
-@app.post("/api/orders")
-def api_create_order():
+@app.get("/api/orders")
+def api_orders():
     user, err = require_auth(["admin", "worker", "client"])
     if err:
         return err
 
-    data = request.get_json(silent=True) or {}
-    item_name = str(data.get("item_name", "")).strip()
-    quantity = int(data.get("quantity") or 1)
-    delivery_date = str(data.get("delivery_date") or "").strip() or None
-    notes = str(data.get("notes") or "").strip() or None
-    client_name = str(data.get("client_name") or user["full_name"]).strip()
-    client_phone = normalize_phone(str(data.get("client_phone") or user["phone"]))
-
-    if not item_name or quantity <= 0:
-        return jsonify({"error": "Mahsulot nomi va sonini kiriting"}), 400
-
-    with get_conn() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                """
-                INSERT INTO orders (client_name, client_phone, item_name, quantity, delivery_date, notes, status)
-                VALUES (%s, %s, %s, %s, %s, %s, 'new')
-                RETURNING *
-                """,
-                (client_name, client_phone, item_name, quantity, delivery_date, notes),
-            )
-            order = cur.fetchone()
-        conn.commit()
-
-    return jsonify({"order": order}), 201
+    items = _fetch_orders(
+        user,
+        date_from=(request.args.get("date_from") or "").strip(),
+        date_to=(request.args.get("date_to") or "").strip(),
+        status=(request.args.get("status") or "").strip(),
+    )
+    return jsonify({"items": items})
 
 
-@app.patch("/api/orders/<int:order_id>")
-def api_update_order(order_id: int):
+@app.get("/api/orders/export.csv")
+def api_export_csv():
     user, err = require_auth(["admin", "worker"])
     if err:
         return err
 
-    data = request.get_json(silent=True) or {}
-    status = data.get("status")
-    worker_id = data.get("worker_id")
-
-    sets = []
-    params = []
-
-    if status in ("new", "in_progress", "done", "cancelled"):
-        sets.append("status = %s")
-        params.append(status)
-
-    if user["role"] == "admin" and worker_id is not None:
-        sets.append("worker_id = %s")
-        params.append(int(worker_id) if worker_id != "" else None)
-    elif user["role"] == "worker" and status == "in_progress":
-        sets.append("worker_id = COALESCE(worker_id, %s)")
-        params.append(user["id"])
-
-    if not sets:
-        return jsonify({"error": "Yangilash uchun maydon yo'q"}), 400
-
-    params.append(order_id)
-    with get_conn() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                f"UPDATE orders SET {', '.join(sets)} WHERE id = %s RETURNING *",
-                params,
-            )
-            order = cur.fetchone()
-        conn.commit()
-
-    if not order:
-        return jsonify({"error": "Buyurtma topilmadi"}), 404
-    return jsonify({"order": order})
-
-
-@app.get("/api/export.csv")
-def api_export_csv():
-    _, err = require_auth(["admin", "worker"])
-    if err:
-        return err
-
-    with get_conn() as conn:
-        with conn.cursor() as cur:
-            cur.execute("SELECT * FROM orders ORDER BY id DESC")
-            rows = cur.fetchall()
+    items = _fetch_orders(
+        user,
+        date_from=(request.args.get("date_from") or "").strip(),
+        date_to=(request.args.get("date_to") or "").strip(),
+        status=(request.args.get("status") or "").strip(),
+    )
 
     buf = io.StringIO()
     writer = csv.writer(buf)
     writer.writerow(
-        ["ID", "Mijoz", "Telefon", "Mahsulot", "Soni", "Sana", "Holat", "Izoh"]
+        ["Kod", "Sana/Vaqt", "Holat", "Mijoz", "Telefon", "Mahsulotlar", "Summa", "Izoh"]
     )
-    for r in rows:
+    for o in items:
         writer.writerow(
             [
-                r["id"],
-                r["client_name"],
-                r["client_phone"],
-                r["item_name"],
-                r["quantity"],
-                r["delivery_date"] or "",
-                r["status"],
-                r["notes"] or "",
+                o["code"],
+                o["created_at"],
+                o["status"],
+                o["client_name"],
+                o["client_phone"],
+                o["items_text"],
+                o["total_price"],
+                o["comment"],
             ]
         )
 
@@ -394,34 +389,36 @@ def api_export_csv():
     )
 
 
-@app.get("/api/export.xlsx")
+@app.get("/api/orders/export.xlsx")
 def api_export_xlsx():
-    _, err = require_auth(["admin", "worker"])
+    user, err = require_auth(["admin", "worker"])
     if err:
         return err
 
-    with get_conn() as conn:
-        with conn.cursor() as cur:
-            cur.execute("SELECT * FROM orders ORDER BY id DESC")
-            rows = cur.fetchall()
+    items = _fetch_orders(
+        user,
+        date_from=(request.args.get("date_from") or "").strip(),
+        date_to=(request.args.get("date_to") or "").strip(),
+        status=(request.args.get("status") or "").strip(),
+    )
 
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = "Orders"
     ws.append(
-        ["ID", "Mijoz", "Telefon", "Mahsulot", "Soni", "Sana", "Holat", "Izoh"]
+        ["Kod", "Sana/Vaqt", "Holat", "Mijoz", "Telefon", "Mahsulotlar", "Summa", "Izoh"]
     )
-    for r in rows:
+    for o in items:
         ws.append(
             [
-                r["id"],
-                r["client_name"],
-                r["client_phone"],
-                r["item_name"],
-                r["quantity"],
-                r["delivery_date"] or "",
-                r["status"],
-                r["notes"] or "",
+                o["code"],
+                o["created_at"],
+                o["status"],
+                o["client_name"],
+                o["client_phone"],
+                o["items_text"],
+                o["total_price"],
+                o["comment"],
             ]
         )
 
@@ -436,38 +433,33 @@ def api_export_xlsx():
     )
 
 
-def _save_bot_order(tg_id: int, full_name: str, text: str) -> int:
-    item_name = text.strip()
-    quantity = 1
-    if "*" in item_name:
-        parts = item_name.rsplit("*", 1)
-        item_name = parts[0].strip()
-        try:
-            quantity = max(1, int(parts[1].strip()))
-        except ValueError:
-            quantity = 1
+def _save_full_bot_order(data: dict) -> tuple[int, str]:
+    tg_id = data["tg_id"]
+    full_name = data.get("full_name") or "Mijoz"
+    phone = normalize_phone(data.get("phone") or "") or f"+tg_{tg_id}"
+    items_text = f"{data['item_name']} x {data['quantity']}"
+    comment = data.get("comment") or ""
+    lat = data.get("lat")
+    lon = data.get("lon")
 
-    phone = f"+tg_{tg_id}"
     with get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute(
                 """
-                INSERT INTO orders (client_name, client_phone, client_tg_id, item_name, quantity, delivery_date, status)
-                VALUES (%s, %s, %s, %s, %s, %s, 'new')
+                INSERT INTO orders (
+                    code, client_name, client_phone, client_tg_id,
+                    items_text, comment, lat, lon, status
+                )
+                VALUES ('', %s, %s, %s, %s, %s, %s, %s, 'NEW')
                 RETURNING id
                 """,
-                (
-                    full_name or "Mijoz",
-                    phone,
-                    tg_id,
-                    item_name or "Mehmonxona mahsuloti",
-                    quantity,
-                    datetime.utcnow().strftime("%Y-%m-%d"),
-                ),
+                (full_name, phone, tg_id, items_text, comment, lat, lon),
             )
             order_id = cur.fetchone()["id"]
+            code = f"ORD-{order_id:04d}"
+            cur.execute("UPDATE orders SET code = %s WHERE id = %s", (code, order_id))
         conn.commit()
-    return order_id
+    return order_id, code
 
 
 async def _run_client_bot():
@@ -477,21 +469,102 @@ async def _run_client_bot():
     dp = Dispatcher()
 
     @dp.message(CommandStart())
-    async def cmd_start(message: Message):
+    async def cmd_start(message: Message, state: FSMContext):
+        await state.clear()
+        await state.set_state(OrderForm.item_name)
         await message.answer(
-            "Assalomu alaykum! Buyurtma berish uchun mahsulot nomini yozing "
-            "(masalan: <code>Eva SP * 50</code>).",
+            "Assalomu alaykum! Buyurtma berish uchun 1-savol:\n"
+            "Qaysi mahsulot kerak? (masalan: Eva SP, Izalon, Baxmal)",
+            reply_markup=ReplyKeyboardRemove(),
+        )
+
+    @dp.message(OrderForm.item_name, F.text)
+    async def step_item(message: Message, state: FSMContext):
+        await state.update_data(item_name=message.text.strip())
+        await state.set_state(OrderForm.quantity)
+        await message.answer("2-savol: Necha dona (yoki qancha) kerak?")
+
+    @dp.message(OrderForm.quantity, F.text)
+    async def step_qty(message: Message, state: FSMContext):
+        await state.update_data(quantity=message.text.strip())
+        await state.set_state(OrderForm.phone)
+        kb = ReplyKeyboardMarkup(
+            keyboard=[[KeyboardButton(text="Raqamni yuborish", request_contact=True)]],
+            resize_keyboard=True,
+            one_time_keyboard=True,
+        )
+        await message.answer(
+            "3-savol: Telefon raqamingizni yuboring (yoki tugmani bosing).",
+            reply_markup=kb,
+        )
+
+    @dp.message(OrderForm.phone)
+    async def step_phone(message: Message, state: FSMContext):
+        phone = (
+            message.contact.phone_number
+            if message.contact
+            else (message.text or "").strip()
+        )
+        await state.update_data(phone=phone)
+        await state.set_state(OrderForm.comment)
+        kb = ReplyKeyboardMarkup(
+            keyboard=[[KeyboardButton(text="Izohsiz davom etish")]],
+            resize_keyboard=True,
+            one_time_keyboard=True,
+        )
+        await message.answer(
+            "4-savol: Sana, vaqt yoki qo'shimcha izoh yozing.",
+            reply_markup=kb,
+        )
+
+    @dp.message(OrderForm.comment, F.text)
+    async def step_comment(message: Message, state: FSMContext):
+        txt = message.text.strip()
+        comment = "" if txt == "Izohsiz davom etish" else txt
+        await state.update_data(comment=comment)
+        await state.set_state(OrderForm.location)
+        kb = ReplyKeyboardMarkup(
+            keyboard=[
+                [KeyboardButton(text="Lokatsiyani yuborish", request_location=True)],
+                [KeyboardButton(text="Lokatsiyasiz yuborish")],
+            ],
+            resize_keyboard=True,
+            one_time_keyboard=True,
+        )
+        await message.answer(
+            "5-savol: Yetkazib berish lokatsiyasini yuboring.",
+            reply_markup=kb,
+        )
+
+    @dp.message(OrderForm.location)
+    async def step_location(message: Message, state: FSMContext):
+        lat = lon = None
+        if message.location:
+            lat = message.location.latitude
+            lon = message.location.longitude
+
+        data = await state.get_data()
+        data.update(
+            {
+                "tg_id": message.from_user.id,
+                "full_name": message.from_user.full_name,
+                "lat": lat,
+                "lon": lon,
+            }
+        )
+        _, code = _save_full_bot_order(data)
+        await state.clear()
+        await message.answer(
+            f"Rahmat! Buyurtmangiz qabul qilindi.\nKod: <b>{code}</b>",
             parse_mode="HTML",
+            reply_markup=ReplyKeyboardRemove(),
         )
 
     @dp.message(F.text)
-    async def handle_order(message: Message):
-        order_id = _save_bot_order(
-            message.from_user.id,
-            message.from_user.full_name,
-            message.text,
-        )
-        await message.answer(f"Buyurtma #{order_id} qabul qilindi!")
+    async def fallback_start(message: Message, state: FSMContext):
+        await state.set_state(OrderForm.item_name)
+        await state.update_data(item_name=message.text.strip())
+        await message.answer("2-savol: Necha dona (yoki qancha) kerak?")
 
     await dp.start_polling(bot, handle_signals=False)
 
@@ -505,7 +578,7 @@ async def _run_worker_bot():
     @dp.message(CommandStart())
     async def cmd_start(message: Message):
         await message.answer(
-            "Bajaruvchi boti faol. Yangi buyurtmalarni ko'rish uchun /orders yozing."
+            "Bajaruvchi boti faol. Yangi buyurtmalar uchun /orders yozing."
         )
 
     @dp.message(F.text == "/orders")
@@ -513,15 +586,14 @@ async def _run_worker_bot():
         with get_conn() as conn:
             with conn.cursor() as cur:
                 cur.execute(
-                    "SELECT id, client_name, item_name, quantity, status FROM orders WHERE status = 'new' ORDER BY id DESC LIMIT 15"
+                    "SELECT code, client_name, items_text, status FROM orders WHERE status = 'NEW' ORDER BY id DESC LIMIT 15"
                 )
                 rows = cur.fetchall()
         if not rows:
             await message.answer("Hozircha yangi buyurtmalar yo'q.")
             return
         lines = [
-            f"#{r['id']} — {r['item_name']} ({r['quantity']} dona) | {r['client_name']}"
-            for r in rows
+            f"{r['code']} — {r['items_text']} | {r['client_name']}" for r in rows
         ]
         await message.answer("\n".join(lines))
 
