@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="uz">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Buyurtma & Xodimlar Paneli</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 0; background: #0f172a; color: #e2e8f0; }
+    .hidden { display: none; }
+    .card { background: #1e293b; border-radius: 12px; padding: 16px; margin: 14px; }
+    .login-card { max-width: 380px; margin: 80px auto; display: flex; flex-direction: column; gap: 10px; }
+    input, select, button, .btn { padding: 8px 12px; border-radius: 8px; border: 1px solid #334155; background: #0f172a; color: #f8fafc; text-decoration: none; }
+    button, .btn { cursor: pointer; background: #2563eb; border-color: #2563eb; }
+    .topbar { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; padding: 12px 16px; background: #111827; }
+    .actions, .row { display: flex; flex-wrap: wrap; gap: 8px; }
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 14px; }
+    th, td { border: 1px solid #334155; padding: 8px; text-align: left; white-space: nowrap; }
+    th { background: #0f172a; }
+    .cal-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 10px; }
+    .cal-day { background: #0f172a; border: 1px solid #334155; border-radius: 10px; padding: 10px; }
+    .err { color: #f87171; }
+  </style>
+</head>
+<body>
+  <div id="loginBox" class="card login-card">
+    <h2>Kirish</h2>
+    <input id="loginPhone" placeholder="Telefon (+99890...)" />
+    <input id="loginPass" type="password" placeholder="Parol" />
+    <button onclick="login()">Kirish</button>
+    <p id="loginErr" class="err"></p>
+  </div>
+
+  <div id="appBox" class="hidden">
+    <header class="topbar">
+      <strong id="meInfo"></strong>
+      <div class="actions">
+        <input type="date" id="dateFrom" />
+        <input type="date" id="dateTo" />
+        <select id="statusFilter">
+          <option value="">Barcha holat</option>
+          <option value="NEW">NEW</option>
+          <option value="ACCEPTED">ACCEPTED</option>
+          <option value="DONE">DONE</option>
+        </select>
+        <button onclick="loadOrders()">Filtrlash</button>
+        <a id="xlsxLink" class="btn" href="/api/orders/export.xlsx">Excel (.xlsx)</a>
+        <a class="btn" href="/api/orders/export.csv">CSV</a>
+        <button onclick="logout()">Chiqish</button>
+      </div>
+    </header>
+
+    <section class="card">
+      <h3>Kalendar (Sana va vaqt)</h3>
+      <div id="calendarGrid" class="cal-grid"></div>
+    </section>
+
+    <section class="card">
+      <h3>Buyurtmalar jadvali</h3>
+      <div class="table-wrap">
+        <table id="ordersTable">
+          <thead>
+            <tr>
+              <th>Kod</th><th>Sana/Vaqt</th><th>Holat</th><th>Mijoz</th>
+              <th>Telefon</th><th>Mahsulotlar</th><th>Summa</th><th>Izoh</th><th>Lokatsiya</th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="staffSection" class="card hidden">
+      <h3>Xodimlar va parollar yaratish (Admin)</h3>
+      <div class="row">
+        <input id="stName" placeholder="Ism familiya" />
+        <input id="stPhone" placeholder="Telefon" />
+        <select id="stRole">
+          <option value="worker">Bajaruvchi (ishchi)</option>
+          <option value="client">Mijoz</option>
+          <option value="admin">Admin</option>
+        </select>
+        <input id="stTgId" placeholder="Telegram ID (ixtiyoriy)" />
+        <input id="stPass" placeholder="Parol" />
+        <button onclick="createStaff()">Yaratish</button>
+      </div>
+      <div class="table-wrap">
+        <table id="staffTable">
+          <thead><tr><th>ID</th><th>Ism</th><th>Telefon</th><th>Rol</th><th>TG ID</th><th>Sana</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </section>
+  </div>
+
+  <script>
+    let currentUser = null;
+    async function login() {
+      const r = await fetch("/api/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          phone: document.getElementById("loginPhone").value.trim(),
+          password: document.getElementById("loginPass").value
+        })
+      });
+      const d = await r.json();
+      if (!r.ok) { document.getElementById("loginErr").textContent = d.error || "Xato"; return; }
+      document.getElementById("loginErr").textContent = "";
+      await checkMe();
+    }
+    async function logout() { await fetch("/api/logout", { method: "POST" }); location.reload(); }
+    async function checkMe() {
+      const r = await fetch("/api/me");
+      if (!r.ok) return;
+      const d = await r.json();
+      currentUser = d.user;
+      document.getElementById("loginBox").classList.add("hidden");
+      document.getElementById("appBox").classList.remove("hidden");
+      document.getElementById("meInfo").textContent = `${currentUser.full_name} (${currentUser.role})`;
+      if (currentUser.role === "admin") { document.getElementById("staffSection").classList.remove("hidden"); loadStaff(); }
+      await loadOrders();
+    }
+    function updateExportLinks() {
+      const qs = new URLSearchParams();
+      const df = document.getElementById("dateFrom").value, dt = document.getElementById("dateTo").value;
+      if (df) qs.set("date_from", df); if (dt) qs.set("date_to", dt);
+      document.getElementById("xlsxLink").href = `/api/orders/export.xlsx?${qs.toString()}`;
+    }
+    async function loadOrders() {
+      updateExportLinks();
+      const qs = new URLSearchParams();
+      const df = document.getElementById("dateFrom").value, dt = document.getElementById("dateTo").value, st = document.getElementById("statusFilter").value;
+      if (df) qs.set("date_from", df); if (dt) qs.set("date_to", dt); if (st) qs.set("status", st);
+      const r = await fetch(`/api/orders?${qs.toString()}`);
+      const items = (await r.json()).items || [];
+      document.querySelector("#ordersTable tbody").innerHTML = items.map(o => {
+        const mapLink = (o.lat && o.lon) ? `<a target="_blank" href="https://maps.google.com/?q=${o.lat},${o.lon}">Xarita</a>` : "-";
+        return `<tr><td>${o.code}</td><td>${o.created_at || ""}</td><td>${o.status}</td><td>${o.client_name || ""}</td><td>${o.client_phone || ""}</td><td>${o.items_text || ""}</td><td>${Number(o.total_price || 0).toLocaleString()}</td><td>${o.comment || ""}</td><td>${mapLink}</td></tr>`;
+      }).join("");
+      const byDay = {};
+      for (const o of items) {
+        const day = (o.created_at || "").slice(0, 10) || "Noma'lum";
+        byDay[day] = byDay[day] || { count: 0, sum: 0, times: [] };
+        byDay[day].count += 1; byDay[day].sum += Number(o.total_price || 0);
+        const t = (o.created_at || "").slice(11, 16); if (t) byDay[day].times.push(t);
+      }
+      document.getElementById("calendarGrid").innerHTML = Object.entries(byDay).map(([day, info]) =>
+        `<div class="cal-day"><strong>${day}</strong><div>Buyurtma: ${info.count} ta</div><div>Summa: ${info.sum.toLocaleString()}</div><small>Vaqtlari: ${info.times.slice(0, 4).join(", ") || "-"}</small></div>`
+      ).join("") || "<div>Ma'lumot yo‘q</div>";
+    }
+    async function loadStaff() {
+      const r = await fetch("/api/staff"); if (!r.ok) return;
+      const items = (await r.json()).items || [];
+      document.querySelector("#staffTable tbody").innerHTML = items.map(s =>
+        `<tr><td>${s.id}</td><td>${s.full_name}</td><td>${s.phone}</td><td>${s.role}</td><td>${s.tg_id || "-"}</td><td>${s.created_at || ""}</td></tr>`
+      ).join("");
+    }
+    async function createStaff() {
+      const r = await fetch("/api/staff", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          full_name: document.getElementById("stName").value.trim(),
+          phone: document.getElementById("stPhone").value.trim(),
+          role: document.getElementById("stRole").value,
+          tg_id: document.getElementById("stTgId").value.trim(),
+          password: document.getElementById("stPass").value
+        })
+      });
+      const d = await r.json();
+      if (!r.ok) { alert(d.error || "Xato"); return; }
+      alert("Yaratildi!"); loadStaff();
+    }
+    checkMe();
+  </script>
+</body>
+</html>
