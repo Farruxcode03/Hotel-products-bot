@@ -42,11 +42,14 @@ app.secret_key = FLASK_SECRET_KEY
 
 _bots_started = False
 _bots_lock = threading.Lock()
+_worker_bot_ref = None
+_bot_loop_ref = None
 
 
 class OrderForm(StatesGroup):
     item_name = State()
     quantity = State()
+    price = State()
     phone = State()
     comment = State()
     location = State()
@@ -89,25 +92,34 @@ def init_db():
                 """
                 CREATE TABLE IF NOT EXISTS users (
                     id SERIAL PRIMARY KEY,
-                    full_name TEXT NOT NULL,
-                    phone TEXT UNIQUE NOT NULL,
-                    password_hash TEXT NOT NULL,
+                    full_name TEXT NOT NULL DEFAULT 'Foydalanuvchi',
+                    phone TEXT,
+                    password_hash TEXT NOT NULL DEFAULT '',
                     role TEXT NOT NULL DEFAULT 'client',
                     tg_id BIGINT,
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 );
                 """
             )
+            # Eski bazada ustunlar yetishmasa, avtomatik qo'shamiz
+            cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS full_name TEXT NOT NULL DEFAULT 'Foydalanuvchi';")
+            cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS phone TEXT;")
+            cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS password_hash TEXT NOT NULL DEFAULT '';")
+            cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'client';")
+            cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS tg_id BIGINT;")
+            cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP;")
+            cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS users_phone_unique_idx ON users (phone) WHERE phone IS NOT NULL;")
+
             cur.execute(
                 """
                 CREATE TABLE IF NOT EXISTS orders (
                     id SERIAL PRIMARY KEY,
                     code TEXT NOT NULL DEFAULT '',
-                    client_name TEXT NOT NULL,
-                    client_phone TEXT NOT NULL,
+                    client_name TEXT NOT NULL DEFAULT 'Mijoz',
+                    client_phone TEXT NOT NULL DEFAULT '',
                     client_tg_id BIGINT,
                     worker_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
-                    items_text TEXT NOT NULL,
+                    items_text TEXT NOT NULL DEFAULT '',
                     total_price NUMERIC(14, 2) NOT NULL DEFAULT 0,
                     comment TEXT,
                     lat DOUBLE PRECISION,
@@ -117,6 +129,19 @@ def init_db():
                 );
                 """
             )
+            cur.execute("ALTER TABLE orders ADD COLUMN IF NOT EXISTS code TEXT NOT NULL DEFAULT '';")
+            cur.execute("ALTER TABLE orders ADD COLUMN IF NOT EXISTS client_name TEXT NOT NULL DEFAULT 'Mijoz';")
+            cur.execute("ALTER TABLE orders ADD COLUMN IF NOT EXISTS client_phone TEXT NOT NULL DEFAULT '';")
+            cur.execute("ALTER TABLE orders ADD COLUMN IF NOT EXISTS client_tg_id BIGINT;")
+            cur.execute("ALTER TABLE orders ADD COLUMN IF NOT EXISTS worker_id INTEGER REFERENCES users(id) ON DELETE SET NULL;")
+            cur.execute("ALTER TABLE orders ADD COLUMN IF NOT EXISTS items_text TEXT NOT NULL DEFAULT '';")
+            cur.execute("ALTER TABLE orders ADD COLUMN IF NOT EXISTS total_price NUMERIC(14, 2) NOT NULL DEFAULT 0;")
+            cur.execute("ALTER TABLE orders ADD COLUMN IF NOT EXISTS comment TEXT;")
+            cur.execute("ALTER TABLE orders ADD COLUMN IF NOT EXISTS lat DOUBLE PRECISION;")
+            cur.execute("ALTER TABLE orders ADD COLUMN IF NOT EXISTS lon DOUBLE PRECISION;")
+            cur.execute("ALTER TABLE orders ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'NEW';")
+            cur.execute("ALTER TABLE orders ADD COLUMN IF NOT EXISTS created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP;")
+
             admin_phone_norm = normalize_phone(ADMIN_PHONE) or "+998901234567"
             cur.execute("SELECT id FROM users WHERE phone = %s", (admin_phone_norm,))
             if not cur.fetchone():
@@ -190,7 +215,7 @@ def api_login():
             cur.execute("SELECT * FROM users WHERE phone = %s", (phone,))
             user = cur.fetchone()
 
-    if not user or not check_password_hash(user["password_hash"], password):
+    if not user or not user.get("password_hash") or not check_password_hash(user["password_hash"], password):
         return jsonify({"error": "Telefon yoki parol noto'g'ri"}), 401
 
     session["user_id"] = user["id"]
@@ -433,11 +458,46 @@ def api_export_xlsx():
     )
 
 
+def _parse_price(raw: str) -> float:
+    cleaned = "".join(ch for ch in (raw or "") if ch.isdigit() or ch == ".")
+    if not cleaned:
+        return 0.0
+    try:
+        return float(cleaned)
+    except ValueError:
+        return 0.0
+
+
+def _notify_workers_sync(text: str):
+    if not _worker_bot_ref or not _bot_loop_ref or _bot_loop_ref.is_closed():
+        return
+    try:
+        with get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT tg_id FROM users WHERE role IN ('worker', 'admin') AND tg_id IS NOT NULL")
+                rows = cur.fetchall()
+        tg_ids = [r["tg_id"] for r in rows if r["tg_id"]]
+        if not tg_ids:
+            return
+
+        async def _send_all():
+            for chat_id in tg_ids:
+                try:
+                    await _worker_bot_ref.send_message(chat_id, text)
+                except Exception as exc:
+                    app.logger.warning("Worker xabar yuborilmadi (%s): %s", chat_id, exc)
+
+        asyncio.run_coroutine_threadsafe(_send_all(), _bot_loop_ref)
+    except Exception as exc:
+        app.logger.warning("Worker notify xatosi: %s", exc)
+
+
 def _save_full_bot_order(data: dict) -> tuple[int, str]:
     tg_id = data["tg_id"]
     full_name = data.get("full_name") or "Mijoz"
     phone = normalize_phone(data.get("phone") or "") or f"+tg_{tg_id}"
     items_text = f"{data['item_name']} x {data['quantity']}"
+    total_price = _parse_price(str(data.get("price") or "0"))
     comment = data.get("comment") or ""
     lat = data.get("lat")
     lon = data.get("lon")
@@ -448,17 +508,25 @@ def _save_full_bot_order(data: dict) -> tuple[int, str]:
                 """
                 INSERT INTO orders (
                     code, client_name, client_phone, client_tg_id,
-                    items_text, comment, lat, lon, status
+                    items_text, total_price, comment, lat, lon, status
                 )
-                VALUES ('', %s, %s, %s, %s, %s, %s, %s, 'NEW')
+                VALUES ('', %s, %s, %s, %s, %s, %s, %s, %s, 'NEW')
                 RETURNING id
                 """,
-                (full_name, phone, tg_id, items_text, comment, lat, lon),
+                (full_name, phone, tg_id, items_text, total_price, comment, lat, lon),
             )
             order_id = cur.fetchone()["id"]
             code = f"ORD-{order_id:04d}"
             cur.execute("UPDATE orders SET code = %s WHERE id = %s", (code, order_id))
         conn.commit()
+
+    _notify_workers_sync(
+        f"Yangi buyurtma {code}!\n"
+        f"Mijoz: {full_name} ({phone})\n"
+        f"Mahsulot: {items_text}\n"
+        f"Summa: {total_price:,.0f}\n"
+        f"Izoh: {comment or '-'}"
+    )
     return order_id, code
 
 
@@ -487,6 +555,19 @@ async def _run_client_bot():
     @dp.message(OrderForm.quantity, F.text)
     async def step_qty(message: Message, state: FSMContext):
         await state.update_data(quantity=message.text.strip())
+        await state.set_state(OrderForm.price)
+        kb = ReplyKeyboardMarkup(
+            keyboard=[[KeyboardButton(text="Keyin kelishiladi")]],
+            resize_keyboard=True,
+            one_time_keyboard=True,
+        )
+        await message.answer("3-savol: Taxminiy summa (yoki 'Keyin kelishiladi').", reply_markup=kb)
+
+    @dp.message(OrderForm.price, F.text)
+    async def step_price(message: Message, state: FSMContext):
+        txt = message.text.strip()
+        price = 0.0 if txt == "Keyin kelishiladi" else _parse_price(txt)
+        await state.update_data(price=price)
         await state.set_state(OrderForm.phone)
         kb = ReplyKeyboardMarkup(
             keyboard=[[KeyboardButton(text="Raqamni yuborish", request_contact=True)]],
@@ -494,17 +575,13 @@ async def _run_client_bot():
             one_time_keyboard=True,
         )
         await message.answer(
-            "3-savol: Telefon raqamingizni yuboring (yoki tugmani bosing).",
+            "4-savol: Telefon raqamingizni yuboring (yoki tugmani bosing).",
             reply_markup=kb,
         )
 
     @dp.message(OrderForm.phone)
     async def step_phone(message: Message, state: FSMContext):
-        phone = (
-            message.contact.phone_number
-            if message.contact
-            else (message.text or "").strip()
-        )
+        phone = message.contact.phone_number if message.contact else (message.text or "").strip()
         await state.update_data(phone=phone)
         await state.set_state(OrderForm.comment)
         kb = ReplyKeyboardMarkup(
@@ -513,7 +590,7 @@ async def _run_client_bot():
             one_time_keyboard=True,
         )
         await message.answer(
-            "4-savol: Sana, vaqt yoki qo'shimcha izoh yozing.",
+            "5-savol: Sana, vaqt yoki qo'shimcha izoh yozing.",
             reply_markup=kb,
         )
 
@@ -532,7 +609,7 @@ async def _run_client_bot():
             one_time_keyboard=True,
         )
         await message.answer(
-            "5-savol: Yetkazib berish lokatsiyasini yuboring.",
+            "6-savol: Yetkazib berish lokatsiyasini yuboring.",
             reply_markup=kb,
         )
 
@@ -562,7 +639,7 @@ async def _run_client_bot():
 
     @dp.message(F.text)
     async def fallback_start(message: Message, state: FSMContext):
-        await state.set_state(OrderForm.item_name)
+        await state.set_state(OrderForm.quantity)
         await state.update_data(item_name=message.text.strip())
         await message.answer("2-savol: Necha dona (yoki qancha) kerak?")
 
@@ -570,15 +647,28 @@ async def _run_client_bot():
 
 
 async def _run_worker_bot():
+    global _worker_bot_ref, _bot_loop_ref
     if not WORKER_BOT_TOKEN:
         return
     bot = Bot(token=WORKER_BOT_TOKEN)
+    _worker_bot_ref = bot
+    _bot_loop_ref = asyncio.get_running_loop()
     dp = Dispatcher()
 
     @dp.message(CommandStart())
     async def cmd_start(message: Message):
+        tg_id = message.from_user.id
+        with get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE users SET tg_id = %s WHERE tg_id = %s",
+                    (tg_id, tg_id),
+                )
+            conn.commit()
         await message.answer(
-            "Bajaruvchi boti faol. Yangi buyurtmalar uchun /orders yozing."
+            f"Bajaruvchi boti faol. Sizning TG ID: <code>{tg_id}</code>\n"
+            "Yangi buyurtmalar uchun /orders yozing.",
+            parse_mode="HTML",
         )
 
     @dp.message(F.text == "/orders")
@@ -586,14 +676,15 @@ async def _run_worker_bot():
         with get_conn() as conn:
             with conn.cursor() as cur:
                 cur.execute(
-                    "SELECT code, client_name, items_text, status FROM orders WHERE status = 'NEW' ORDER BY id DESC LIMIT 15"
+                    "SELECT code, client_name, items_text, total_price, status FROM orders WHERE status = 'NEW' ORDER BY id DESC LIMIT 15"
                 )
                 rows = cur.fetchall()
         if not rows:
             await message.answer("Hozircha yangi buyurtmalar yo'q.")
             return
         lines = [
-            f"{r['code']} — {r['items_text']} | {r['client_name']}" for r in rows
+            f"{r['code']} — {r['items_text']} ({float(r['total_price'] or 0):,.0f}) | {r['client_name']}"
+            for r in rows
         ]
         await message.answer("\n".join(lines))
 
@@ -618,13 +709,13 @@ def start_bots_once():
     with _bots_lock:
         if _bots_started:
             return
-        if CLIENT_BOT_TOKEN:
-            threading.Thread(
-                target=_bot_thread_target, args=(_run_client_bot,), daemon=True
-            ).start()
         if WORKER_BOT_TOKEN:
             threading.Thread(
                 target=_bot_thread_target, args=(_run_worker_bot,), daemon=True
+            ).start()
+        if CLIENT_BOT_TOKEN:
+            threading.Thread(
+                target=_bot_thread_target, args=(_run_client_bot,), daemon=True
             ).start()
         _bots_started = True
 
